@@ -1,0 +1,132 @@
+.avatar-container {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 20px;
+    overflow-x: auto;
+    margin-bottom: 30px;
+}
+
+.avatar-item {
+    flex: 0 0 auto;
+    width: 120px;
+    text-align: center;
+    padding: 10px;
+    border-radius: 8px;
+    transition: all 0.3s ease;
+}
+
+.avatar-item img {
+    width: 100px;
+    height: auto;
+    margin-bottom: 10px;
+}
+
+.avatar-item .avatar-title {
+    font-size: 0.8rem;
+    margin: 0;
+    color: #666;
+}
+
+/* Estados de classificação */
+.avatar-item.selected {
+    transform: scale(1.05);
+    box-shadow: 0 4px 8px rgba(0,0,0,0.1);
+}
+
+/* Abaixo */
+.avatar-item.selected.avatar-abaixo {
+    border: 3px solid #87CEEB;
+    background-color: rgba(135, 206, 235, 0.15);
+}
+
+/* Normal */
+.avatar-item.selected.avatar-normal {
+    border: 3px solid #4CAF50;
+    background-color: rgba(76, 175, 80, 0.15);
+}
+
+/* Acima 1, 2, 3 */
+.avatar-item.selected.avatar-acima1 {
+    border: 3px solid #FFA500;
+    background-color: rgba(255, 165, 0, 0.15);
+}
+
+.avatar-item.selected.avatar-acima2 {
+    border: 3px solid #FF8C00;
+    background-color: rgba(255, 140, 0, 0.15);
+}
+
+.avatar-item.selected.avatar-acima3 {
+    border: 3px solid #FF7F50;
+    background-color: rgba(255, 127, 80, 0.15);
+}
+
+/* Alto 1, 2, 3 */
+.avatar-item.selected.avatar-alto1 {
+    border: 3px solid #FF4500;
+    background-color: rgba(255, 69, 0, 0.15);
+}
+
+.avatar-item.selected.avatar-alto2 {
+    border: 3px solid #DC143C;
+    background-color: rgba(220, 20, 60, 0.15);
+}
+
+.avatar-item.selected.avatar-alto3 {
+    border: 3px solid #8B0000;
+    background-color: rgba(139, 0, 0, 0.15);
+}
+
+/* Estado inativo */
+.avatar-item:not(.selected) {
+    opacity: 0.5;
+    border: 2px solid #ddd;
+    background-color: transparent;
+}
+
+/* Responsividade */
+@media (max-width: 768px) {
+    .avatar-container {
+        justify-content: center;
+        padding: 10px;
+        flex-wrap: wrap;
+        gap: 5px;
+    }
+    
+    .avatar-item {
+        width: calc(25% - 10px); /* 4 avatares por linha */
+        min-width: 60px;
+        padding: 5px;
+    }
+    
+    .avatar-item img {
+        width: 100%;
+        max-width: 60px;
+    }
+
+    .avatar-item .avatar-title {
+        font-size: 0.7rem;
+    }
+}
+
+@media (max-width: 480px) {
+    .avatar-container {
+        gap: 3px;
+    }
+
+    .avatar-item {
+        width: calc(25% - 6px); /* 4 avatares por linha em telas muito pequenas */
+        min-width: 50px;
+        padding: 3px;
+    }
+    
+    .avatar-item img {
+        max-width: 50px;
+    }
+
+    .avatar-item .avatar-title {
+        font-size: 0.6rem;
+    }
+}

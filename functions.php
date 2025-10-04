@@ -1,7 +1,8 @@
 <?php
 if ( ! defined( 'ABSPATH' ) ) exit;
 
-// Inclui o Navwalker
+// Inclui o Navwalker (necessário apenas se estiver usando o Bootstrap Navwalker)
+// Se você não está usando esta classe, pode comentar ou remover a linha abaixo.
 require_once get_template_directory() . '/inc/class-wp-bootstrap-navwalker.php';
 
 // ======================================================================================
@@ -59,6 +60,180 @@ if ( ! defined( 'AVALIACAO_CORPORAL_NONCE' ) ) {
 }
 
 // ======================================================================================
+// 1.1. ENQUEUES E AJAX ADMINISTRATIVOS (Bioimpedância)
+// ======================================================================================
+if ( is_admin() ) :
+    
+    /**
+     * Enqueue de CSS customizado para os relatórios do Admin.
+     */
+    function dev_wordpress_admin_report_styles() {
+        // Estilos para o relatório de comparação e display de análise
+        $css = "
+            .dev-report-table {
+                width: 100%;
+                border-collapse: collapse;
+                margin-top: 20px;
+                font-size: 13px;
+            }
+            .dev-report-table th, .dev-report-table td {
+                border: 1px solid #ddd;
+                padding: 8px 10px;
+                text-align: left;
+            }
+            .dev-report-table th {
+                background-color: #f8f8f8;
+                font-weight: 600;
+                width: 30%;
+            }
+            .dev-report-table .current-data {
+                background-color: #e6f7ff; /* Azul claro */
+                font-weight: 700;
+            }
+            .analise-display {
+                display: inline-block;
+                padding: 2px 8px;
+                border-radius: 4px;
+                font-size: 0.9em;
+                font-weight: bold;
+                margin-left: 10px;
+                border: 1px solid #ccc;
+            }
+            .analise-title {
+                font-size: 1.1em;
+                font-weight: bold;
+                margin-top: 15px;
+                padding-bottom: 5px;
+                border-bottom: 1px solid #eee;
+            }
+            .campo-input-group {
+                display: flex;
+                align-items: center;
+            }
+            .campo-input-group input {
+                flex-shrink: 0;
+                width: 100px;
+            }
+        ";
+        wp_add_inline_style( 'wp-admin', $css );
+    }
+    add_action( 'admin_enqueue_scripts', 'dev_wordpress_admin_report_styles' );
+
+    /**
+     * Enqueue e Localização do script de cálculo de IMC/Composição.
+     */
+    function dev_wordpress_enqueue_admin_scripts( $hook ) {
+        global $post;
+
+        // Apenas carrega na tela de edição do CPT 'bioimpedancia'
+        if ( $hook === 'post.php' || $hook === 'post-new.php' ) {
+            if ( isset( $post ) && $post->post_type === 'bioimpedancia' ) {
+                
+                wp_enqueue_script( 'jquery' ); 
+
+                // 1. Enfileira a biblioteca Chart.js (CDN)
+                wp_enqueue_script( 
+                    'chart-js', 
+                    'https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js', 
+                    [], 
+                    '4.4.1', 
+                    true 
+                );
+
+                // 2. Enfileira o script de cálculo (Deve estar em /assets/js/imc-calculator.js no seu tema)
+                wp_enqueue_script( 
+                    'imc-calculator-js', 
+                    get_template_directory_uri() . '/assets/js/imc-calculator.js', 
+                    [ 'jquery', 'chart-js' ], // Adicionado 'chart-js' como dependência
+                    '1.0.0', 
+                    true 
+                );
+
+                // 3. Localiza dados iniciais (se estiver editando um post existente)
+                $paciente_id = get_post_meta( $post->ID, '_paciente_id', true );
+                $altura_cm = 0;
+                $idade_real_anos = 0; 
+                $genero = 'nao_informado';
+
+                if ( $paciente_id ) {
+                    $paciente_id = absint($paciente_id);
+                    $altura_cm = floatval( get_post_meta( $paciente_id, '_avaliacao_altura', true ) );
+                    $genero = sanitize_text_field( get_post_meta( $paciente_id, '_paciente_genero', true ) ); 
+                    $data_nascimento_str = get_post_meta( $paciente_id, '_paciente_nascimento', true );
+
+                    if ($data_nascimento_str) {
+                        $data_nascimento = new DateTime($data_nascimento_str);
+                        $hoje = new DateTime();
+                        $idade_real_anos = $data_nascimento->diff($hoje)->y;
+                    }
+                }
+
+                // Busca todo o histórico para os gráficos
+                $history_data = dev_wordpress_get_bioimpedancia_history( $paciente_id ); 
+
+                $data_array = [
+                    'ajax_url'            => admin_url( 'admin-ajax.php' ),
+                    'nonce'               => wp_create_nonce( 'bioimpedancia_ajax_nonce' ),
+                    'initial_paciente_id'   => $paciente_id,
+                    'initial_height_cm'     => $altura_cm,
+                    'initial_real_age'      => $idade_real_anos,
+                    'initial_gender'        => $genero,
+                    'history_data'          => $history_data, // DADOS PARA GRÁFICOS
+                ];
+
+                wp_localize_script( 'imc-calculator-js', 'ImcData', $data_array );
+            }
+        }
+    }
+    add_action( 'admin_enqueue_scripts', 'dev_wordpress_enqueue_admin_scripts' );
+
+    /**
+     * Endpoint AJAX para buscar a altura, idade e gênero do paciente selecionado.
+     * Usado pelo JS para os cálculos de IMC/Composição.
+     */
+    function dev_wordpress_ajax_get_paciente_bioimpedancia_info() {
+        // 1. Verifica Nonce e Permissão
+        check_ajax_referer( 'bioimpedancia_ajax_nonce', 'nonce' );
+
+        // Verifica permissão (apenas usuários logados no admin)
+        if ( ! current_user_can( 'edit_posts' ) ) {
+            wp_send_json_error( [ 'message' => 'Permissão negada.' ] );
+        }
+
+        // 2. Sanitiza a entrada
+        $paciente_id = absint( $_POST['paciente_id'] ?? 0 );
+
+        if ( ! $paciente_id ) {
+            wp_send_json_error( [ 'message' => 'ID do paciente inválido.' ] );
+        }
+
+        // 3. Busca o Altura, Gênero e Data de Nascimento
+        $altura_cm = floatval( get_post_meta( $paciente_id, '_avaliacao_altura', true ) );
+        $genero = sanitize_text_field( get_post_meta( $paciente_id, '_paciente_genero', true ) ); 
+        $data_nascimento_str = get_post_meta( $paciente_id, '_paciente_nascimento', true );
+        
+        // Calcula a Idade Real em anos
+        $idade_real_anos = 0;
+        if ($data_nascimento_str) {
+            $data_nascimento = new DateTime($data_nascimento_str);
+            $hoje = new DateTime();
+            $idade_real_anos = $data_nascimento->diff($hoje)->y; // Obtém apenas os anos
+        }
+
+        // 4. Envia o JSON de sucesso
+        wp_send_json_success( [ 
+            'altura_cm'       => $altura_cm,
+            'idade_real_anos' => $idade_real_anos,
+            'genero'          => $genero,
+        ] );
+    }
+    // Conecta o AJAX para usuários logados e não-logados (Admin Only)
+    add_action( 'wp_ajax_get_paciente_bioimpedancia_info', 'dev_wordpress_ajax_get_paciente_bioimpedancia_info' );
+
+endif; // Fim da Seção 1.1
+
+
+// ======================================================================================
 // 2. REGISTRO DO CUSTOM POST TYPE: AVALIAÇÃO CORPORAL (Principal)
 // ======================================================================================
 
@@ -110,12 +285,13 @@ function dev_wordpress_register_perimetria_cpt() {
         'public'                => false,
         'show_ui'               => true,
         'show_in_menu'          => 'edit.php?post_type=avaliacao_corporal', // Submenu de Avaliações
-        'publicly_queryable'    => false,
+        'publicly_queryable'    => true,
         'capability_type'       => 'post',
     ];
     register_post_type( 'perimetria', $args );
 }
 add_action( 'init', 'dev_wordpress_register_perimetria_cpt', 0 );
+
 
 function dev_wordpress_register_bioimpedancia_cpt() {
     $labels = [
@@ -129,12 +305,20 @@ function dev_wordpress_register_bioimpedancia_cpt() {
     ];
     $args = [
         'labels'                => $labels,
-        'supports'              => [], // Remove Título e Editor
-        'public'                => false,
+        'supports'              => [], 
+        'hierarchical'          => false,
+        'public'                => true, // Essencial para ser visível
         'show_ui'               => true,
-        'show_in_menu'          => 'edit.php?post_type=avaliacao_corporal', // Submenu de Avaliações
-        'publicly_queryable'    => false,
+        'show_in_menu'          => 'edit.php?post_type=avaliacao_corporal',
+        'menu_position'         => 5,
+        'show_in_admin_bar'     => true,
+        'show_in_nav_menus'     => true,
+        'can_export'            => true,
+        'has_archive'           => false, // Não precisamos de uma página de arquivo para todos os relatórios
+        'exclude_from_search'   => true,  // Impede que relatórios apareçam em buscas no site
+        'publicly_queryable'    => true,  // Essencial para que a URL funcione
         'capability_type'       => 'post',
+        'rewrite'               => [ 'slug' => 'bioimpedancia', 'with_front' => false ], // Garante a URL base correta
     ];
     register_post_type( 'bioimpedancia', $args );
 }
@@ -160,7 +344,7 @@ add_action( 'admin_init', 'dev_wordpress_force_remove_editor_support' );
 
 
 // ======================================================================================
-// 5. LÓGICA DE TÍTULO AUTOMÁTICO (AVALIAÇÃO CORPORAL) - CORRIGIDO
+// 5. LÓGICA DE TÍTULO AUTOMÁTICO (AVALIAÇÃO CORPORAL)
 // ======================================================================================
 
 /**
@@ -189,7 +373,6 @@ function dev_wordpress_auto_set_avaliacao_corporal_title( $post_id ) {
         // Fallback
         $new_title = 'Avaliação sem nome (ID: ' . $post_id . ')';
     } else {
-        // ✅ CORREÇÃO APLICADA: Usa APENAS o nome do paciente
         $new_title = $clean_name; 
     }
 
@@ -209,11 +392,11 @@ add_action( 'save_post', 'dev_wordpress_auto_set_avaliacao_corporal_title', 99 )
 
 
 // ======================================================================================
-// 6. COLUNAS ADMINISTRATIVAS CUSTOMIZADAS (PERIMETRIA E BIOIMPEDÂNCIA) - CORRIGIDO
+// 6. COLUNAS ADMINISTRATIVAS CUSTOMIZADAS (PERIMETRIA E BIOIMPEDÂNCIA)
 // ======================================================================================
 
 /**
- * 🚨 CORREÇÃO DE ERRO FATAL: As funções de colunas SÓ DEVEM RODAR no Painel Admin.
+ * As funções de colunas SÓ DEVEM RODAR no Painel Admin.
  */
 if ( is_admin() ) :
 
@@ -273,11 +456,6 @@ if ( is_admin() ) :
 
     /**
      * Define automaticamente o título de um post de Perimetria ou Bioimpedância no formato "Paciente - Data da Medição".
-     *
-     * Usa o hook 'wp_insert_post_data' para modificar o título antes de salvar.
-     * @param array $data    Array de dados do post a serem salvos.
-     * @param array $postarr Array de dados do post, proveniente do $_POST.
-     * @return array O array de dados do post modificado.
      */
     function dev_wordpress_auto_set_relatorio_title( $data, $postarr ) {
         $cpt_type = $data['post_type'];
@@ -329,11 +507,380 @@ endif; // Fim da correção is_admin() para Colunas
 
 
 // ======================================================================================
-// 7. METABOXES (CAMPOS PERSONALIZADOS) E RENDERIZAÇÃO - ATUALIZADO
+// 7. LÓGICAS DE ANÁLISE E UTILIDADE (Bioimpedância)
+// ======================================================================================
+    /**
+     * Busca todo o histórico de bioimpedância de um paciente para a geração de gráficos.
+     *
+     * @param int $paciente_id O ID do CPT principal (avaliacao_corporal).
+     * @return array Um array com os dados históricos mapeados.
+     */
+    function dev_wordpress_get_bioimpedancia_history( $paciente_id ) {
+        if ( ! $paciente_id ) {
+            return [];
+        }
+
+        // Busca todas as avaliações de bioimpedância para este paciente, ordenadas pela data da medição.
+        $args = [
+            'post_type'      => 'bioimpedancia',
+            'posts_per_page' => -1, // Todos os posts
+            'orderby'        => 'meta_value', 
+            'meta_key'       => '_bioimpedancia_data', // Ordena pela data da medição
+            'order'          => 'ASC', // Do mais antigo ao mais recente
+            'meta_query'     => [
+                [
+                    'key'     => '_paciente_id',
+                    'value'   => absint( $paciente_id ),
+                    'compare' => '=',
+                    'type'    => 'NUMERIC',
+                ],
+            ],
+            'post_status'    => 'publish', 
+            'fields'         => 'ids', // Apenas IDs para otimizar
+        ];
+
+        $post_ids = get_posts( $args );
+
+        $history_data = [];
+        foreach ( $post_ids as $post_id ) {
+            $data_raw = get_post_meta( $post_id, '_bioimpedancia_data', true );
+            
+            $history_data[] = [
+                'data_medicao'          => date_i18n( 'd/m/Y', strtotime( $data_raw ) ),
+                'peso_total'            => floatval( get_post_meta( $post_id, '_bioimpedancia_peso_total', true ) ),
+                'massa_muscular'        => floatval( get_post_meta( $post_id, '_bioimpedancia_massa_magra', true ) ),
+                'gordura_corporal'      => floatval( get_post_meta( $post_id, '_bioimpedancia_massa_gorda', true ) ),
+                'idade_corporal'        => absint( get_post_meta( $post_id, '_bioimpedancia_idade_corporal', true ) ),
+                'imc'                   => floatval( get_post_meta( $post_id, '_bioimpedancia_imc', true ) ),
+            ];
+        }
+
+        return $history_data;
+    }
+
+if ( is_admin() ) : // As funções de cálculo e análise rodam apenas no Admin para Meta Box e AJAX
+
+    /**
+     * Calcula o IMC e define a faixa de peso ideal com base no peso, altura e idade.
+     *
+     * @param float $peso_kg Peso atual em kg.
+     * @param float $altura_cm Altura em cm.
+     * @param int $idade_anos Idade real em anos.
+     * @return array
+     */
+    function dev_wordpress_calculate_imc_and_range( $peso_kg, $altura_cm, $idade_anos ) {
+        if ( $altura_cm <= 0 || $peso_kg <= 0 ) {
+            return [
+                'imc' => 0,
+                'classificacao' => 'Dados Insuficientes',
+                'faixa_imc' => 'N/A',
+                'peso_ideal_min' => 'N/A',
+                'peso_ideal_max' => 'N/A',
+            ];
+        }
+
+        $altura_m = $altura_cm / 100;
+        $imc = $peso_kg / ( $altura_m * $altura_m );
+        $imc = round( $imc, 2 );
+
+        // 1. Definição da Faixa de IMC (Ajuste para Idosos > 65 anos)
+        if ( $idade_anos > 65 ) {
+            // Faixa para idosos (WHO - 2020)
+            $imc_min = 22.0;
+            $imc_max = 27.0;
+            $faixa_imc_label = '22.0 - 27.0';
+        } else {
+            // Faixa padrão para adultos
+            $imc_min = 18.5;
+            $imc_max = 24.9;
+            $faixa_imc_label = '18.5 - 24.9';
+        }
+
+        // 2. Cálculo do Peso Ideal (massa ideal = IMC * altura^2)
+        $peso_ideal_min = round( $imc_min * ( $altura_m * $altura_m ), 1 );
+        $peso_ideal_max = round( $imc_max * ( $altura_m * $altura_m ), 1 );
+
+        // 3. Classificação
+        $classificacao = '';
+        if ( $imc < $imc_min ) {
+            $classificacao = ( $idade_anos > 65 ) ? 'Baixo Peso (Risco)' : 'Baixo Peso';
+        } elseif ( $imc >= $imc_min && $imc <= $imc_max ) {
+            $classificacao = ( $idade_anos > 65 ) ? 'Eutrofia (Peso Normal)' : 'Peso Normal';
+        } elseif ( $imc > $imc_max && $imc < 29.9 ) {
+            $classificacao = 'Sobrepeso';
+        } elseif ( $imc >= 30.0 && $imc < 34.9 ) {
+            $classificacao = 'Obesidade Grau I';
+        } elseif ( $imc >= 35.0 && $imc < 39.9 ) {
+            $classificacao = 'Obesidade Grau II';
+        } else {
+            $classificacao = 'Obesidade Grau III';
+        }
+
+        return [
+            'imc' => $imc,
+            'classificacao' => $classificacao,
+            'faixa_imc' => $faixa_imc_label,
+            'peso_ideal_min' => number_format( $peso_ideal_min, 1, ',', '.' ),
+            'peso_ideal_max' => number_format( $peso_ideal_max, 1, ',', '.' ),
+        ];
+    }
+
+    /**
+     * Retorna a classificação de diferentes parâmetros de composição corporal.
+     *
+     * @param float $value O valor da medição (em % ou nível).
+     * @param string $type O tipo de medição ('bf' - body fat, 'smm' - skeletal muscle mass, 'vf' - visceral fat, 'bmr' - basal metabolic rate).
+     * @param string $gender O gênero ('masculino', 'feminino').
+     * @param int $age A idade.
+     * @return array
+     */
+    function dev_wordpress_get_body_composition_analysis( $value, $type, $gender, $age ) {
+        $value = floatval( $value );
+        $age = absint( $age );
+        $genero_norm = ( $gender === 'masculino' ) ? 'M' : 'F';
+        $classificacao = 'N/A';
+        $faixa_label = '';
+
+        if ( $value <= 0 ) {
+            return ['classificacao' => 'Não Informado', 'faixa_label' => 'N/A'];
+        }
+
+        switch ( $type ) {
+            case 'bf': // Body Fat (%)
+                if ( $genero_norm === 'M' ) {
+                    if ( $age <= 30 ) { $faixa_ref = [10.0, 20.0]; } elseif ( $age <= 50 ) { $faixa_ref = [12.0, 22.0]; } else { $faixa_ref = [14.0, 25.0]; }
+                } else { // Feminino
+                    if ( $age <= 30 ) { $faixa_ref = [18.0, 28.0]; } elseif ( $age <= 50 ) { $faixa_ref = [20.0, 30.0]; } else { $faixa_ref = [22.0, 32.0]; }
+                }
+                $faixa_label = "{$faixa_ref[0]}% - {$faixa_ref[1]}%";
+                if ( $value < $faixa_ref[0] ) { $classificacao = 'Muito Baixa'; } elseif ( $value <= $faixa_ref[1] ) { $classificacao = 'Normal'; } else { $classificacao = 'Alta'; }
+                break;
+            
+            case 'smm': // Skeletal Muscle Mass (%)
+                if ( $genero_norm === 'M' ) {
+                    if ( $age <= 30 ) { $faixa_ref = [40.0, 48.0]; } elseif ( $age <= 50 ) { $faixa_ref = [38.0, 46.0]; } else { $faixa_ref = [36.0, 44.0]; }
+                } else { // Feminino
+                    if ( $age <= 30 ) { $faixa_ref = [34.0, 42.0]; } elseif ( $age <= 50 ) { $faixa_ref = [32.0, 40.0]; } else { $faixa_ref = [30.0, 38.0]; }
+                }
+                $faixa_label = "{$faixa_ref[0]}% - {$faixa_ref[1]}%";
+                if ( $value < $faixa_ref[0] ) { $classificacao = 'Baixa'; } elseif ( $value <= $faixa_ref[1] ) { $classificacao = 'Normal'; } else { $classificacao = 'Alta'; }
+                break;
+
+            case 'vf': // Visceral Fat (Level)
+                $faixa_label = '1 - 9';
+                if ( $value <= 9 ) { $classificacao = 'Normal'; } elseif ( $value <= 14 ) { $classificacao = 'Alto'; } else { $classificacao = 'Muito Alto'; }
+                break;
+
+            case 'bmr': // Basal Metabolic Rate (Kcal) - Valores de referência aproximados e simplificados
+                if ( $genero_norm === 'M' ) {
+                    if ( $age <= 30 ) { $faixa_ref = [1600, 2000]; } elseif ( $age <= 50 ) { $faixa_ref = [1500, 1900]; } else { $faixa_ref = [1400, 1800]; }
+                } else { // Feminino
+                    if ( $age <= 30 ) { $faixa_ref = [1200, 1600]; } elseif ( $age <= 50 ) { $faixa_ref = [1100, 1500]; } else { $faixa_ref = [1000, 1400]; }
+                }
+                $faixa_label = "{$faixa_ref[0]} - {$faixa_ref[1]} Kcal";
+                if ( $value < $faixa_ref[0] ) { $classificacao = 'Baixa'; } elseif ( $value <= $faixa_ref[1] ) { $classificacao = 'Ideal'; } else { $classificacao = 'Alta'; }
+                break;
+        }
+
+        return ['classificacao' => $classificacao, 'faixa_label' => $faixa_label];
+    }
+
+    /**
+     * Busca os dados da Bioimpedância mais antiga (por data) para comparação.
+     *
+     * @param int $paciente_id O ID do CPT principal (avaliacao_corporal).
+     * @param int $current_post_id O ID do CPT bioimpedancia atual.
+     * @return array|null Os dados da avaliação anterior ou null.
+     */
+    function dev_wordpress_get_previous_bioimpedancia_data( $paciente_id, $current_post_id ) {
+        if ( ! $paciente_id || $current_post_id === 0 ) {
+            return null;
+        }
+
+        $current_data_meta = get_post_meta( $current_post_id, '_bioimpedancia_data', true );
+        
+        $args = [
+            'post_type'      => 'bioimpedancia',
+            'posts_per_page' => 1,
+            'orderby'        => 'meta_value', 
+            'meta_key'       => '_bioimpedancia_data', 
+            'order'          => 'DESC', // Pega a mais recente
+            'meta_query'     => [
+                'relation' => 'AND',
+                [
+                    'key'     => '_paciente_id',
+                    'value'   => absint( $paciente_id ),
+                    'compare' => '=',
+                    'type'    => 'NUMERIC',
+                ],
+            ],
+            'post_status'    => 'publish', // Apenas posts publicados
+        ];
+
+        // Se estiver editando e houver data, busca o post anterior mais recente
+        if ( ! empty( $current_data_meta ) ) {
+             $args['meta_query'][] = [ 
+                'key'     => '_bioimpedancia_data', 
+                'compare' => '<',
+                'value'   => $current_data_meta, // Data anterior à atual
+            ];
+            $args['post__not_in'] = [ absint( $current_post_id ) ];
+        } else {
+             // Se for novo ou sem data, busca o mais recente de todos para o paciente
+             $args['post__not_in'] = [ absint( $current_post_id ) ]; // Exclui o post atual se for edição
+        }
+
+        $previous_posts = get_posts( $args );
+
+        if ( empty( $previous_posts ) ) {
+            return null;
+        }
+        
+        $previous_post_id = $previous_posts[0]->ID;
+        
+        // Mapeia e retorna apenas os dados necessários
+        $meta_keys = [
+            'data'                  => '_bioimpedancia_data',
+            'peso'                  => '_bioimpedancia_peso_total',
+            'massa_muscular'        => '_bioimpedancia_massa_magra',
+            'gordura_corporal'      => '_bioimpedancia_massa_gorda',
+            'taxa_metabolica'       => '_bioimpedancia_taxa_metabolica',
+            'idade_corporal'        => '_bioimpedancia_idade_corporal',
+            'imc'                   => '_bioimpedancia_imc',
+            'gordura_visceral'      => '_bioimpedancia_gordura_visceral',
+        ];
+
+        $data = [];
+        foreach ( $meta_keys as $key => $meta_key ) {
+            $data[ $key ] = get_post_meta( $previous_post_id, $meta_key, true );
+        }
+
+        $data['post_id'] = $previous_post_id;
+
+        return $data;
+    }
+
+
+    /**
+     * Renderiza a tabela de comparação da Bioimpedância.
+     *
+     * @param array $current_data Dados da avaliação atual.
+     * @param array|null $previous_data Dados da avaliação anterior (se houver).
+     */
+    function dev_wordpress_render_bioimpedancia_comparison_table( $current_data, $previous_data ) {
+        
+        // Verifica se há dados atuais e anteriores para comparação
+        if ( empty( $current_data['data'] ) ) {
+            echo '<p>' . esc_html__( 'Para ver a comparação, preencha a data e o paciente no formulário acima e salve o rascunho.', 'meu-tema' ) . '</p>';
+            return;
+        }
+
+        if ( ! $previous_data ) {
+            echo '<p>' . esc_html__( 'Não há avaliações de Bioimpedância anteriores para este paciente.', 'meu-tema' ) . '</p>';
+            return;
+        }
+        
+        $prev_data_label = date_i18n( 'd/m/Y', strtotime( $previous_data['data'] ) ); 
+        $current_data_label = date_i18n( 'd/m/Y', strtotime( $current_data['data'] ) );
+
+        // Título e sublinhado
+        echo '<div class="analise-title">' . esc_html__( 'Comparação com Avaliação Anterior', 'meu-tema' ) . '</div>';
+
+        // Tabela de comparação
+        echo '<table class="dev-report-table">';
+        echo '<thead><tr>';
+        echo '<th>' . esc_html__( 'Medida', 'meu-tema' ) . '</th>';
+        echo '<th>' . esc_html__( 'Avaliação Anterior', 'meu-tema' ) . ' (' . esc_html( $prev_data_label ) . ')</th>';
+        echo '<th class="current-data">' . esc_html__( 'Avaliação Atual (Valor e Diferença)', 'meu-tema' ) . ' (' . esc_html( $current_data_label ) . ')</th>'; // Nome da coluna alterado
+        echo '</tr></thead>';
+        echo '<tbody>';
+
+        // Lista de campos para comparação (Chave da Meta Box => Label)
+        $fields_to_compare = [
+            'peso'               => 'Peso (kg)',
+            'massa_muscular'     => 'Músculo Esquelético (%)',
+            'gordura_corporal'   => 'Gordura Corporal (%)',
+            'gordura_visceral'   => 'Gordura Visceral (Nível)',
+            'taxa_metabolica'    => 'Metabolismo Basal (Kcal)',
+            'idade_corporal'     => 'Idade Corporal (anos)',
+            'imc'                => 'IMC',
+        ];
+
+        foreach ( $fields_to_compare as $key => $label ) {
+            
+            $current_val = floatval( $current_data[ $key ] ?? 0 );
+            $previous_val = floatval( $previous_data[ $key ] ?? 0 );
+
+            // Display dos valores
+            $current_display = ( $current_val > 0 ) ? number_format( $current_val, ( in_array( $key, ['peso', 'massa_muscular', 'gordura_corporal', 'imc'] ) ? 2 : 0 ), ',', '.' ) : '0';
+            $previous_display = ( $previous_val > 0 ) ? number_format( $previous_val, ( in_array( $key, ['peso', 'massa_muscular', 'gordura_corporal', 'imc'] ) ? 2 : 0 ), ',', '.' ) : 'N/A';
+            
+            $diff_value = $current_val - $previous_val;
+            $diff_display = 'N/A';
+            $diff_style = '';
+            
+            // Lógica para cálculo e formatação da diferença
+            $current_cell_content = esc_html( $current_display ); // Inicializa o conteúdo da célula atual: o valor atual
+            
+            if ( $current_val > 0 && $previous_val > 0 ) {
+                $diff_display_raw = number_format( abs( $diff_value ), ( in_array( $key, ['peso', 'massa_muscular', 'gordura_corporal', 'imc'] ) ? 2 : 0 ), ',', '.' );
+                
+                // Lógica de cor da diferença (Ex: Perder gordura é bom, ganhar músculo é bom)
+                if ( in_array( $key, ['peso', 'gordura_corporal', 'gordura_visceral', 'idade_corporal', 'imc'] ) ) {
+                    // Quanto menor, melhor (↓ verde / ↑ vermelho)
+                    if ( $diff_value < 0 ) {
+                        $diff_style = 'style="color: green; font-weight: bold;"';
+                        $diff_indicator = '↓';
+                    } elseif ( $diff_value > 0 ) {
+                        $diff_style = 'style="color: red; font-weight: bold;"';
+                        $diff_indicator = '↑';
+                    } else {
+                        $diff_style = 'style="color: #666; font-weight: bold;"';
+                        $diff_indicator = '↔';
+                    }
+                } elseif ( in_array( $key, ['massa_muscular', 'taxa_metabolica'] ) ) {
+                    // Quanto maior, melhor (↑ verde / ↓ vermelho)
+                    if ( $diff_value > 0 ) {
+                        $diff_style = 'style="color: green; font-weight: bold;"';
+                        $diff_indicator = '↑';
+                    } elseif ( $diff_value < 0 ) {
+                        $diff_style = 'style="color: red; font-weight: bold;"';
+                        $diff_indicator = '↓';
+                    } else {
+                        $diff_style = 'style="color: #666; font-weight: bold;"';
+                        $diff_indicator = '↔';
+                    }
+                }
+                
+                // CONTEÚDO FINAL DA CÉLULA ATUAL: APENAS O VALOR ATUAL e a DIFERENÇA
+                $current_cell_content = esc_html( $current_display ) . ' <span ' . $diff_style . '>(' . esc_html( $diff_indicator . ' ' . $diff_display_raw ) . ')</span>';
+                
+            } else {
+                // Se não houver comparação ou dados, apenas mostra o valor atual
+                 $current_cell_content = esc_html( $current_display ) . ' <span style="color: #666;">(N/A)</span>';
+            }
+
+            // Cria a linha da tabela
+            echo '<tr>';
+            echo '<th>' . esc_html( $label ) . '</th>';
+            echo '<td>' . esc_html( $previous_display ) . '</td>';
+            // A coluna atual agora contém o valor + a diferença entre parênteses
+            echo '<td class="current-data">' . $current_cell_content . '</td>'; 
+            echo '</tr>';
+        }
+
+        echo '</tbody>';
+        echo '</table>';
+    }
+endif; // Fim da Seção 7 (Lógicas de Análise)
+
+
+// ======================================================================================
+// 8. METABOXES (CAMPOS PERSONALIZADOS) E RENDERIZAÇÃO
 // ======================================================================================
 
 /**
- * 🚨 CORREÇÃO DE ERRO FATAL: As funções de Meta Boxes SÓ DEVEM RODAR no Painel Admin.
+ * As funções de Meta Boxes SÓ DEVEM RODAR no Painel Admin.
  */
 if ( is_admin() ) :
 
@@ -463,12 +1010,11 @@ if ( is_admin() ) :
             </tbody>
         </table>
         
-        <p class="description">Use ponto (`.`) como separador decimal (ex: 35.5).</p>
         <?php
     }
 
     /**
-     * Renderiza a Meta Box da Bioimpedância. (NOVA VERSÃO COM ORDEM CORRETA E IMC AUTOMÁTICO)
+     * Renderiza a Meta Box da Bioimpedância. (VERSÃO COMPLETA COM ANÁLISE, COMPARAÇÃO E GRÁFICOS)
      */
     function dev_wordpress_render_bioimpedancia_data_meta_box( $post ) {
         // Nonce Field: Proteção contra CSRF
@@ -485,22 +1031,81 @@ if ( is_admin() ) :
         $data_medicao        = get_post_meta( $post->ID, '_bioimpedancia_data', true );
         $paciente_id         = get_post_meta( $post->ID, '_paciente_id', true ); 
         
-        // CAMPOS EXISTENTES/ATUALIZADOS
+        // CAMPOS
         $peso_total          = get_post_meta( $post->ID, '_bioimpedancia_peso_total', true ); 
         $massa_muscular_esq  = get_post_meta( $post->ID, '_bioimpedancia_massa_magra', true ); 
         $gordura_corporal    = get_post_meta( $post->ID, '_bioimpedancia_massa_gorda', true ); 
         $taxa_metabolica     = get_post_meta( $post->ID, '_bioimpedancia_taxa_metabolica', true ); 
-        
-        // NOVOS CAMPOS
         $idade_corporal      = get_post_meta( $post->ID, '_bioimpedancia_idade_corporal', true ); 
-        $imc                 = get_post_meta( $post->ID, '_bioimpedancia_imc', true ); 
+        $imc                 = get_post_meta( $post->ID, '_bioimpedancia_imc', true ); // Valor salvo, será atualizado pelo JS
         $gordura_visceral    = get_post_meta( $post->ID, '_bioimpedancia_gordura_visceral', true ); 
         
+        // Dados do Paciente (para análise interna)
+        $altura_cm = 0;
+        $idade_real_anos = 0; 
+        $genero = 'nao_informado';
+
+        if ( $paciente_id ) {
+            $altura_cm = floatval( get_post_meta( $paciente_id, '_avaliacao_altura', true ) ); 
+            $genero = sanitize_text_field( get_post_meta( $paciente_id, '_paciente_genero', true ) ); 
+            $data_nascimento_str = get_post_meta( $paciente_id, '_paciente_nascimento', true );
+
+            if ($data_nascimento_str) {
+                 $data_nascimento = new DateTime($data_nascimento_str);
+                 $hoje = new DateTime();
+                 $idade_real_anos = $data_nascimento->diff($hoje)->y;
+            }
+        }
+
+        // =====================================================================
+        // ANÁLISE ATUAL (Em PHP, para renderização inicial)
+        // =====================================================================
+        $analise_peso = dev_wordpress_calculate_imc_and_range( 
+            floatval( $peso_total ), 
+            floatval( $altura_cm ),
+            absint( $idade_real_anos ) 
+        );
+
+        $analise_musculo = dev_wordpress_get_body_composition_analysis( floatval( $massa_muscular_esq ), 'smm', $genero, absint( $idade_real_anos ) );
+        $analise_gordura = dev_wordpress_get_body_composition_analysis( floatval( $gordura_corporal ), 'bf', $genero, absint( $idade_real_anos ) );
+        $analise_visceral = dev_wordpress_get_body_composition_analysis( absint( $gordura_visceral ), 'vf', $genero, absint( $idade_real_anos ) );
+        $analise_bmr = dev_wordpress_get_body_composition_analysis( absint( $taxa_metabolica ), 'bmr', $genero, absint( $idade_real_anos ) );
+
+        $classificacao_peso = $analise_peso['classificacao'];
+        $faixa_imc_label    = $analise_peso['faixa_imc'];
+        $peso_min           = $analise_peso['peso_ideal_min'];
+        $peso_max           = $analise_peso['peso_ideal_max'];
+        $imc_calculado_php  = $analise_peso['imc']; 
+        // O campo IMC exibido é o calculado, se houver altura. Caso contrário, usa o valor salvo.
+        $imc_value = ( $altura_cm > 0 ) ? esc_attr( $imc_calculado_php ) : esc_attr( $imc );
+
+        // Função de ajuda para definir a cor do display de classificação
+        $get_color = function($classification) {
+            if (in_array($classification, ['Peso Normal', 'Eutrofia (Peso Normal)', 'Normal', 'Ideal'])) {
+                return '#d4edda'; // Verde claro
+            } elseif (in_array($classification, ['Sobrepeso', 'Baixo Peso', 'Baixo Peso (Risco)', 'Baixa', 'Alto', 'Risco', 'Muito Baixa'])) {
+                return '#fff3cd'; // Amarelo claro
+            } elseif (strpos($classification, 'Obesidade') !== false || $classification === 'Muito Alto' || $classification === 'Alta') {
+                return '#f8d7da'; // Vermelho claro
+            }
+            return '#f0f0f0'; // Cinza padrão (Não Informado / Dados Insuficientes)
+        };
+        
+        $cor_peso = $get_color($classificacao_peso);
+        $cor_musculo = $get_color($analise_musculo['classificacao']);
+        $cor_gordura = $get_color($analise_gordura['classificacao']);
+        $cor_visceral = $get_color($analise_visceral['classificacao']);
+        $cor_bmr = $get_color($analise_bmr['classificacao']);
+
+
+        // =====================================================================
+        // RENDERIZAÇÃO
+        // =====================================================================
         ?>
         <table class="form-table">
             <tbody>
                 <tr>
-                    <th><label for="_paciente_id_bio">Paciente</label></th>
+                    <th style="width: 20%;"><label for="_paciente_id_bio">Paciente</label></th>
                     <td>
                         <select id="_paciente_id_bio" name="_paciente_id" style="width: 100%;">
                             <option value=""><?php _e( 'Nenhum paciente selecionado', 'meu-tema' ); ?></option>
@@ -510,6 +1115,7 @@ if ( is_admin() ) :
                                 </option>
                             <?php endforeach; ?>
                         </select>
+                        <p class="description">Altura do Paciente: <strong id="paciente_altura_display"><?php echo esc_html( $altura_cm ); ?></strong> cm. Idade Real: <strong id="paciente_idade_display"><?php echo esc_html( $idade_real_anos ); ?></strong> anos.</p>
                     </td>
                 </tr>
                 <tr>
@@ -518,636 +1124,362 @@ if ( is_admin() ) :
                 </tr>
             </tbody>
         </table>
-        
+
         <h3 style="margin-top: 20px; border-bottom: 1px solid #ccc; padding-bottom: 5px;">Medidas de Bioimpedância</h3>
         <table class="form-table">
             <tbody>
                 <tr>
                     <th><label for="_bioimpedancia_peso_total">1. Peso (kg)</label></th>
-                    <td><input type="number" step="0.1" id="_bioimpedancia_peso_total" name="_bioimpedancia_peso_total" value="<?php echo esc_attr( $peso_total ); ?>" class="regular-text" style="width: 100px;"></td>
-                </tr>
-                <tr>
-                    <th><label for="_bioimpedancia_massa_magra">2. Músculo Esquelético (%)</label></th>
-                    <td><input type="number" step="0.1" id="_bioimpedancia_massa_magra" name="_bioimpedancia_massa_magra" value="<?php echo esc_attr( $massa_muscular_esq ); ?>" class="regular-text" style="width: 100px;"></td>
-                </tr>
-                <tr>
-                    <th><label for="_bioimpedancia_idade_corporal">3. Idade Corporal (anos)</label></th>
                     <td>
-                        <input type="number" step="1" id="_bioimpedancia_idade_corporal" name="_bioimpedancia_idade_corporal" value="<?php echo esc_attr( $idade_corporal ); ?>" class="regular-text" style="width: 100px;">
-                        <span id="idade_diferenca_display" style="margin-left: 10px; font-weight: bold;"></span>
-                    </td>
-                </tr>
-                <tr>
-                    <th><label for="_bioimpedancia_imc">4. IMC (%)</label></th>
-                    <td><input type="number" step="0.01" id="_bioimpedancia_imc" name="_bioimpedancia_imc" value="<?php echo esc_attr( $imc ); ?>" class="regular-text" style="width: 100px;" readonly></td>
-                </tr>
-                <tr>
-                    <th><label for="_bioimpedancia_massa_gorda">5. Gordura Corporal (%)</label></th>
-                    <td><input type="number" step="0.1" id="_bioimpedancia_massa_gorda" name="_bioimpedancia_massa_gorda" value="<?php echo esc_attr( $gordura_corporal ); ?>" class="regular-text" style="width: 100px;"></td>
-                </tr>
-                <tr>
-                    <th><label for="_bioimpedancia_gordura_visceral">6. Gordura Visceral</label></th>
-                    <td><input type="number" step="1" id="_bioimpedancia_gordura_visceral" name="_bioimpedancia_gordura_visceral" value="<?php echo esc_attr( $gordura_visceral ); ?>" class="regular-text" style="width: 100px;"></td>
-                </tr>
-                <tr>
-                    <th><label for="_bioimpedancia_taxa_metabolica">7. Metabolismo Basal (Kcal)</label></th>
-                    <td><input type="number" step="1" id="_bioimpedancia_taxa_metabolica" name="_bioimpedancia_taxa_metabolica" value="<?php echo esc_attr( $taxa_metabolica ); ?>" class="regular-text" style="width: 100px;"></td>
-                </tr>
-                
-                <tr>
-                    <th><label for="_bioimpedancia_agua_corporal">Água Corporal (%)</label></th>
-                    <td><input type="number" step="0.1" id="_bioimpedancia_agua_corporal" name="_bioimpedancia_agua_corporal" value="<?php echo esc_attr( get_post_meta( $post->ID, '_bioimpedancia_agua_corporal', true ) ); ?>" class="regular-text" style="width: 100px;"></td>
-                </tr>
-            </tbody>
-        </table>
-        
-        <p class="description">Use ponto (`.`) como separador decimal (ex: 35.5).</p>
-        <?php
-    }
-
-    /**
-     * Renderiza a Meta Box de Ações (Botões de Impressão/PDF).
-     */
-    function dev_wordpress_render_acoes_meta_box( $post ) {
-        $print_url = add_query_arg( ['print_ficha' => 'true'], get_edit_post_link( $post->ID, '' ) );
-        ?>
-        <div style="display: flex; gap: 15px; padding: 10px 0;">
-            <a href="<?php echo esc_url( $print_url ); ?>" target="_blank" class="button button-primary">
-                <span class="dashicons dashicons-download" style="line-height: 1.6;"></span> Gerar Ficha para Impressão/PDF
-            </a>
-        </div>
-        <p class="description">Este botão gera uma visualização limpa da ficha, formatada para impressão em papel timbrado. Na janela de impressão, selecione "Imprimir" ou "Salvar como PDF".</p>
-        <?php
-    }
-
-    /**
-     * Renderiza o conteúdo da Meta Box "Paciente". (ATUALIZADA com campo ALTURA)
-     */
-    function dev_wordpress_render_paciente_data_meta_box( $post ) {
-        wp_nonce_field( AVALIACAO_CORPORAL_NONCE, 'avaliacao_corporal_nonce_field' );
-
-        $nome        = get_post_meta( $post->ID, '_paciente_nome', true );
-        $nascimento  = get_post_meta( $post->ID, '_paciente_nascimento', true );
-        $altura      = get_post_meta( $post->ID, '_avaliacao_altura', true ); // NOVO CAMPO
-        $profissao   = get_post_meta( $post->ID, '_paciente_profissao', true );
-        $cpf         = get_post_meta( $post->ID, '_paciente_cpf', true );
-        $contato     = get_post_meta( $post->ID, '_paciente_contato', true );
-        $endereco    = get_post_meta( $post->ID, '_paciente_endereco', true );
-        $email       = get_post_meta( $post->ID, '_paciente_email', true );
-
-        // Cálculo inicial (em PHP) para o primeiro carregamento
-        $idade_calculada_php = 'Aguardando data';
-        if ( $nascimento ) {
-            $data_nascimento = new DateTime( $nascimento );
-            $hoje = new DateTime();
-            $idade = $data_nascimento->diff( $hoje );
-            $idade_calculada_php = sprintf( '%d anos, %d meses e %d dias', $idade->y, $idade->m, $idade->d );
-        }
-
-        ?>
-        <table class="form-table">
-            <tbody>
-                <tr><th><label for="_paciente_nome">Nome</label></th>
-                    <td><input type="text" id="_paciente_nome" name="_paciente_nome" value="<?php echo esc_attr( $nome ); ?>" class="regular-text" required></td></tr>
-                <tr><th><label for="_paciente_nascimento">Data de Nascimento</label></th>
-                    <td>
-                        <input type="date" id="_paciente_nascimento" name="_paciente_nascimento" value="<?php echo esc_attr( $nascimento ); ?>" class="regular-text" onchange="dev_wordpress_calcular_idade();">
-                    </td>
-                </tr>
-                <tr><th><label>Idade Calculada</label></th>
-                    <td>
-                        <strong id="idade_calculada"><?php echo esc_html( $idade_calculada_php ); ?></strong>
-                        <p class="description">Calculado automaticamente a partir da Data de Nascimento.</p>
-                    </td>
-                </tr>
-                <tr><th><label for="_avaliacao_altura">Altura (cm)</label></th>
-                    <td>
-                        <input type="number" step="0.1" id="_avaliacao_altura" name="_avaliacao_altura" value="<?php echo esc_attr( $altura ); ?>" class="regular-text" style="width: 100px;" required> cm
-                        <p class="description">Altura em centímetros. Essencial para o cálculo do IMC.</p>
-                    </td>
-                </tr>
-                <tr><th><label for="_paciente_profissao">Profissão</label></th>
-                    <td><input type="text" id="_paciente_profissao" name="_paciente_profissao" value="<?php echo esc_attr( $profissao ); ?>" class="regular-text"></td></tr>
-                <tr><th><label for="_paciente_cpf">CPF</label></th>
-                    <td><input type="text" id="_paciente_cpf" name="_paciente_cpf" value="<?php echo esc_attr( $cpf ); ?>" class="regular-text"></td></tr>
-                <tr><th><label for="_paciente_contato">Contato (Telefone)</label></th>
-                    <td><input type="tel" id="_paciente_contato" name="_paciente_contato" value="<?php echo esc_attr( $contato ); ?>" class="regular-text"></td></tr>
-                <tr><th><label for="_paciente_endereco">Endereço</label></th>
-                    <td><input type="text" id="_paciente_endereco" name="_paciente_endereco" value="<?php echo esc_attr( $endereco ); ?>" class="regular-text"></td></tr>
-                <tr><th><label for="_paciente_email">E-mail</label></th>
-                    <td><input type="email" id="_paciente_email" name="_paciente_email" value="<?php echo esc_attr( $email ); ?>" class="regular-text"></td></tr>
-            </tbody>
-        </table>
-        
-        <script>
-        /**
-         * Calcula a idade em anos, meses e dias baseada na data de nascimento.
-         */
-        function dev_wordpress_calcular_idade() {
-            var nascimento_input = document.getElementById('_paciente_nascimento').value;
-            var resultado_span = document.getElementById('idade_calculada');
-
-            if (!nascimento_input) {
-                resultado_span.innerText = 'Aguardando data';
-                return;
-            }
-
-            var data_nasc = new Date(nascimento_input.replace(/-/g, '/')); // Corrige formatação para compatibilidade
-            var hoje = new Date();
-
-            if (isNaN(data_nasc.getTime()) || data_nasc > hoje) {
-                resultado_span.innerText = 'Data inválida ou futura';
-                return;
-            }
-
-            var anos = hoje.getFullYear() - data_nasc.getFullYear();
-            var meses = hoje.getMonth() - data_nasc.getMonth();
-            var dias = hoje.getDate() - data_nasc.getDate();
-
-            if (dias < 0) {
-                meses--;
-                var ultimo_dia_mes_anterior = new Date(hoje.getFullYear(), hoje.getMonth(), 0).getDate();
-                dias += ultimo_dia_mes_anterior;
-            }
-
-            if (meses < 0) {
-                anos--;
-                meses += 12;
-            }
-
-            resultado_span.innerText = anos + ' anos, ' + meses + ' meses e ' + dias + ' dias';
-        }
-
-        // Executa o cálculo ao carregar a página
-        document.addEventListener('DOMContentLoaded', function() {
-            setTimeout(dev_wordpress_calcular_idade, 100);
-        });
-        </script>
-        <?php
-    }
-
-    /**
-     * Renderiza o conteúdo da Meta Box "Anamnese".
-     */
-    function dev_wordpress_render_anamnese_data_meta_box( $post ) {
-        $qp = get_post_meta( $post->ID, '_anamnese_qp', true );
-        $hda = get_post_meta( $post->ID, '_anamnese_hda', true );
-        ?>
-        <table class="form-table">
-            <tbody>
-                <tr><th><label for="_anamnese_qp">Queixa Principal (Q.P.)</label></th>
-                    <td><textarea id="_anamnese_qp" name="_anamnese_qp" rows="5" class="large-text"><?php echo esc_textarea( $qp ); ?></textarea></td></tr>
-                <tr><th><label for="_anamnese_hda">Histórico da Doença Atual (H.D.A.)</label></th>
-                    <td><textarea id="_anamnese_hda" name="_anamnese_hda" rows="5" class="large-text"><?php echo esc_textarea( $hda ); ?></textarea></td></tr>
-            </tbody>
-        </table>
-        <?php
-    }
-
-    /**
-     * Renderiza o conteúdo da Meta Box "Hábitos de Vida".
-     */
-    function dev_wordpress_render_habitos_data_meta_box( $post ) {
-        $alcool = get_post_meta( $post->ID, '_habitos_alcool', true );
-        $alcool_frequencia = get_post_meta( $post->ID, '_habitos_alcool_frequencia', true );
-        $tabagista = get_post_meta( $post->ID, '_habitos_tabagista', true );
-        $atividade_fisica = get_post_meta( $post->ID, '_habitos_atividade_fisica', true );
-        $atividade_qual = get_post_meta( $post->ID, '_habitos_atividade_qual', true );
-        $atividade_frequencia = get_post_meta( $post->ID, '_habitos_atividade_frequencia', true );
-        $alimentacao_tipo = get_post_meta( $post->ID, '_habitos_alimentacao_tipo', true );
-        $refeicoes_diarias = get_post_meta( $post->ID, '_habitos_refeicoes_diarias', true );
-        $consumo_liquido = get_post_meta( $post->ID, '_habitos_consumo_liquido', true );
-        $sono_qualidade = get_post_meta( $post->ID, '_habitos_sono_qualidade', true );
-        $sono_dormir = get_post_meta( $post->ID, '_habitos_sono_dormir', true );
-        $sono_acordar = get_post_meta( $post->ID, '_habitos_sono_acordar', true );
-        $intestino = get_post_meta( $post->ID, '_habitos_intestino', true );
-
-        $display_alcool = ( $alcool === 'sim' ) ? 'table-row' : 'none';
-        $display_atividade = ( $atividade_fisica === 'sim' ) ? 'table-row' : 'none';
-        ?>
-        <table class="form-table">
-            <tbody>
-                <tr><th><label>Consome bebida alcoólica?</label></th>
-                    <td>
-                        <label><input type="radio" name="_habitos_alcool" value="sim" <?php checked( $alcool, 'sim' ); ?> onclick="document.getElementById('row_alcool_freq').style.display='table-row';"> Sim</label>
-                        <label style="margin-left: 20px;"><input type="radio" name="_habitos_alcool" value="nao" <?php checked( $alcool, 'nao' ); ?> onclick="document.getElementById('row_alcool_freq').style.display='none';"> Não</label>
-                    </td>
-                </tr>
-                <tr id="row_alcool_freq" style="display: <?php echo esc_attr( $display_alcool ); ?>;">
-                    <th><label for="_habitos_alcool_frequencia">Frequência</label></th>
-                    <td><input type="text" id="_habitos_alcool_frequencia" name="_habitos_alcool_frequencia" value="<?php echo esc_attr( $alcool_frequencia ); ?>" class="regular-text"></td>
-                </tr>
-                <tr><th><label>Tabagista?</label></th>
-                    <td>
-                        <label><input type="radio" name="_habitos_tabagista" value="sim" <?php checked( $tabagista, 'sim' ); ?>> Sim</label>
-                        <label style="margin-left: 20px;"><input type="radio" name="_habitos_tabagista" value="nao" <?php checked( $tabagista, 'nao' ); ?>> Não</label>
-                    </td>
-                </tr>
-                <tr><th><label>Pratica atividade física?</label></th>
-                    <td>
-                        <label><input type="radio" name="_habitos_atividade_fisica" value="sim" <?php checked( $atividade_fisica, 'sim' ); ?> onclick="document.getElementById('row_atividade_qual').style.display='table-row'; document.getElementById('row_atividade_freq').style.display='table-row';"> Sim</label>
-                        <label style="margin-left: 20px;"><input type="radio" name="_habitos_atividade_fisica" value="nao" <?php checked( $atividade_fisica, 'nao' ); ?> onclick="document.getElementById('row_atividade_qual').style.display='none'; document.getElementById('row_atividade_freq').style.display='none';"> Não</label>
-                    </td>
-                </tr>
-                <tr id="row_atividade_qual" style="display: <?php echo esc_attr( $display_atividade ); ?>;">
-                    <th><label for="_habitos_atividade_qual">Qual atividade?</label></th>
-                    <td><input type="text" id="_habitos_atividade_qual" name="_habitos_atividade_qual" value="<?php echo esc_attr( $atividade_qual ); ?>" class="regular-text"></td>
-                </tr>
-                <tr id="row_atividade_freq" style="display: <?php echo esc_attr( $display_atividade ); ?>;">
-                    <th><label for="_habitos_atividade_frequencia">Frequência</label></th>
-                    <td><input type="text" id="_habitos_atividade_frequencia" name="_habitos_atividade_frequencia" value="<?php echo esc_attr( $atividade_frequencia ); ?>" class="regular-text"></td>
-                </tr>
-                <tr><th><label for="_habitos_alimentacao_tipo">Tipo de alimentação</label></th>
-                    <td><input type="text" id="_habitos_alimentacao_tipo" name="_habitos_alimentacao_tipo" value="<?php echo esc_attr( $alimentacao_tipo ); ?>" class="regular-text"></td>
-                </tr>
-                <tr><th><label for="_habitos_refeicoes_diarias">Refeições diárias</label></th>
-                    <td><input type="number" step="1" id="_habitos_refeicoes_diarias" name="_habitos_refeicoes_diarias" value="<?php echo esc_attr( $refeicoes_diarias ); ?>" class="regular-text" style="width: 80px;"></td>
-                </tr>
-                <tr><th><label for="_habitos_consumo_liquido">Consumo de líquido (L/dia)</label></th>
-                    <td><input type="number" step="0.1" id="_habitos_consumo_liquido" name="_habitos_consumo_liquido" value="<?php echo esc_attr( $consumo_liquido ); ?>" class="regular-text" style="width: 80px;"></td>
-                </tr>
-                <tr><th><label for="_habitos_sono_qualidade">Qualidade do Sono</label></th>
-                    <td><input type="text" id="_habitos_sono_qualidade" name="_habitos_sono_qualidade" value="<?php echo esc_attr( $sono_qualidade ); ?>" class="regular-text"></td>
-                </tr>
-                <tr><th><label>Horário de Sono</label></th>
-                    <td>
-                        Dormir: <input type="time" id="_habitos_sono_dormir" name="_habitos_sono_dormir" value="<?php echo esc_attr( $sono_dormir ); ?>" style="width: 100px;">
-                        Acordar: <input type="time" id="_habitos_sono_acordar" name="_habitos_sono_acordar" value="<?php echo esc_attr( $sono_acordar ); ?>" style="width: 100px;">
-                    </td>
-                </tr>
-                <tr><th><label for="_habitos_intestino">Funcionamento do Intestino</label></th>
-                    <td><input type="text" id="_habitos_intestino" name="_habitos_intestino" value="<?php echo esc_attr( $intestino ); ?>" class="regular-text"></td>
-                </tr>
-            </tbody>
-        </table>
-        <?php
-    }
-
-    /**
-     * Renderiza o conteúdo da Meta Box "Patológicos".
-     */
-    function dev_wordpress_render_patologicos_data_meta_box( $post ) {
-        $data = get_post_meta( $post->ID ); // Obtém todos os dados
-        ?>
-        <table class="form-table">
-            <tbody>
-                <tr><th colspan="2" style="padding-top: 15px; border-bottom: 1px solid #ccc;"><h5>Histórico Patológico Pessoal (HPP)</h5></th></tr>
-                <?php
-                $patologias = [
-                    'HAS' => 'Hipertensão Arterial Sistêmica (HAS)', 
-                    'DM' => 'Diabetes Mellitus (DM)', 
-                    'dislipidemia' => 'Dislipidemia', 
-                    'cardiacas' => 'Doenças Cardíacas', 
-                    'endocrinas' => 'Doenças Endócrinas/Tireoideanas',
-                    'outras_hpp' => 'Outras Doenças (HPP)',
-                ];
-                foreach ($patologias as $key => $label) :
-                    $meta_key_sn = '_patologicos_' . $key . '_sn';
-                    $meta_key_detalhe = '_patologicos_' . $key . '_detalhe';
-                    $sn = $data[$meta_key_sn][0] ?? 'nao';
-                    $detalhe = $data[$meta_key_detalhe][0] ?? '';
-                    $display = ( $sn === 'sim' ) ? 'inline' : 'none';
-                    ?>
-                    <tr>
-                        <th><label><?php echo esc_html( $label ); ?></label></th>
-                        <td>
-                            <label><input type="radio" name="<?php echo esc_attr( $meta_key_sn ); ?>" value="sim" <?php checked( $sn, 'sim' ); ?> onclick="document.getElementById('detalhe_<?php echo esc_attr( $key ); ?>').style.display='inline';"> Sim</label>
-                            <label style="margin-left: 20px;"><input type="radio" name="<?php echo esc_attr( $meta_key_sn ); ?>" value="nao" <?php checked( $sn, 'nao' ); ?> onclick="document.getElementById('detalhe_<?php echo esc_attr( $key ); ?>').style.display='none';"> Não</label>
-                            <span id="detalhe_<?php echo esc_attr( $key ); ?>" style="display: <?php echo esc_attr( $display ); ?>;">
-                                (Qual/Detalhe: <input type="text" name="<?php echo esc_attr( $meta_key_detalhe ); ?>" value="<?php echo esc_attr( $detalhe ); ?>" class="regular-text" style="width: 250px;">)
+                        <div class="campo-input-group">
+                            <input type="number" step="0.01" id="_bioimpedancia_peso_total" name="_bioimpedancia_peso_total" value="<?php echo esc_attr( $peso_total ); ?>" class="regular-text" style="width: 100px;">
+                            <span id="peso_classificacao_display" class="analise-display" style="background-color: <?php echo esc_attr($cor_peso); ?>;">
+                                <?php echo esc_html( $classificacao_peso ); ?>
                             </span>
-                        </td>
-                    </tr>
-                <?php endforeach; ?>
-
-                <tr><th colspan="2" style="padding-top: 25px; border-bottom: 1px solid #ccc;"><h5>Histórico Familiar (HMF)</h5></th></tr>
-                <?php
-                $familiares = [
-                    'familia_has' => 'HAS (Família)', 
-                    'familia_dm' => 'DM (Família)', 
-                    'familia_cancer' => 'Câncer (Família)', 
-                    'familia_obesidade' => 'Obesidade (Família)', 
-                    'outras_hmf' => 'Outras Doenças (HMF)',
-                ];
-                foreach ($familiares as $key => $label) :
-                    $meta_key_sn = '_patologicos_' . $key . '_sn';
-                    $meta_key_detalhe = '_patologicos_' . $key . '_detalhe';
-                    $sn = $data[$meta_key_sn][0] ?? 'nao';
-                    $detalhe = $data[$meta_key_detalhe][0] ?? '';
-                    $display = ( $sn === 'sim' ) ? 'inline' : 'none';
-                    ?>
-                    <tr>
-                        <th><label><?php echo esc_html( $label ); ?></label></th>
-                        <td>
-                            <label><input type="radio" name="<?php echo esc_attr( $meta_key_sn ); ?>" value="sim" <?php checked( $sn, 'sim' ); ?> onclick="document.getElementById('detalhe_<?php echo esc_attr( $key ); ?>').style.display='inline';"> Sim</label>
-                            <label style="margin-left: 20px;"><input type="radio" name="<?php echo esc_attr( $meta_key_sn ); ?>" value="nao" <?php checked( $sn, 'nao' ); ?> onclick="document.getElementById('detalhe_<?php echo esc_attr( $key ); ?>').style.display='none';"> Não</label>
-                            <span id="detalhe_<?php echo esc_attr( $key ); ?>" style="display: <?php echo esc_attr( $display ); ?>;">
-                                (Qual/Parentesco: <input type="text" name="<?php echo esc_attr( $meta_key_detalhe ); ?>" value="<?php echo esc_attr( $detalhe ); ?>" class="regular-text" style="width: 250px;">)
+                        </div>
+                        <p class="description"> 
+                            Peso Ideal (IMC <strong id="faixa_imc_label_display"><?php echo esc_html( $faixa_imc_label ); ?></strong>): 
+                            <strong id="peso_ideal_min_display"><?php echo esc_html( $peso_min ); ?></strong> kg a 
+                            <strong id="peso_ideal_max_display"><?php echo esc_html( $peso_max ); ?></strong> kg 
+                        </p>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="_bioimpedancia_imc">2. IMC</label></th>
+                    <td>
+                        <div class="campo-input-group">
+                            <input type="number" step="0.01" id="_bioimpedancia_imc" name="_bioimpedancia_imc" value="<?php echo $imc_value; ?>" class="regular-text" style="width: 100px;" readonly>
+                            <p class="description" id="imc_note_display" style="margin-left: 10px;">(Calculado automaticamente com base na altura e peso)</p>
+                        </div>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="_bioimpedancia_massa_magra">3. Músculo Esquelético (%)</label></th>
+                    <td>
+                        <div class="campo-input-group">
+                            <input type="number" step="0.1" id="_bioimpedancia_massa_magra" name="_bioimpedancia_massa_magra" value="<?php echo esc_attr( $massa_muscular_esq ); ?>" class="regular-text" style="width: 100px;">
+                            <span id="massa_muscular_classificacao_display" class="analise-display" style="background-color: <?php echo esc_attr($cor_musculo); ?>;">
+                                <?php echo esc_html( $analise_musculo['classificacao'] ); ?>
                             </span>
-                        </td>
-                    </tr>
-                <?php endforeach; ?>
-                
-                <tr><th colspan="2" style="padding-top: 25px; border-bottom: 1px solid #ccc;"><h5>Outras Informações</h5></th></tr>
-                <tr><th><label for="_patologicos_medicamentos">Usa alguma medicação contínua?</label></th>
-                    <td><textarea id="_patologicos_medicamentos" name="_patologicos_medicamentos" rows="3" class="large-text"><?php echo esc_textarea( $data['_patologicos_medicamentos'][0] ?? '' ); ?></textarea></td></tr>
-                <tr><th><label for="_patologicos_cirurgias">Histórico de Cirurgias</label></th>
-                    <td><textarea id="_patologicos_cirurgias" name="_patologicos_cirurgias" rows="3" class="large-text"><?php echo esc_textarea( $data['_patologicos_cirurgias'][0] ?? '' ); ?></textarea></td></tr>
+                            <p class="description" id="massa_muscular_faixa_display" style="margin-left: 10px;">(Ref: <?php echo esc_html( $analise_musculo['faixa_label'] ); ?>)</p>
+                        </div>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="_bioimpedancia_gordura_corporal">4. Gordura Corporal (%)</label></th>
+                    <td>
+                        <div class="campo-input-group">
+                            <input type="number" step="1" id="_bioimpedancia_massa_gorda" name="_bioimpedancia_massa_gorda" value="<?php echo esc_attr( $gordura_corporal ); ?>" class="regular-text" style="width: 100px;">
+                            <span id="gordura_corporal_classificacao_display" class="analise-display" style="background-color: <?php echo esc_attr($cor_gordura); ?>;">
+                                <?php echo esc_html( $analise_gordura['classificacao'] ); ?>
+                            </span>
+                            <p class="description" id="gordura_corporal_faixa_display" style="margin-left: 10px;">(Ref: <?php echo esc_html( $analise_gordura['faixa_label'] ); ?>)</p>
+                        </div>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="_bioimpedancia_gordura_visceral">5. Gordura Visceral</label></th>
+                    <td>
+                        <div class="campo-input-group">
+                            <input type="number" step="1" id="_bioimpedancia_gordura_visceral" name="_bioimpedancia_gordura_visceral" value="<?php echo esc_attr( $gordura_visceral ); ?>" class="regular-text" style="width: 100px;">
+                            <span id="gordura_visceral_classificacao_display" class="analise-display" style="background-color: <?php echo esc_attr($cor_visceral); ?>;">
+                                <?php echo esc_html( $analise_visceral['classificacao'] ); ?>
+                            </span>
+                            <p class="description" id="gordura_visceral_faixa_display" style="margin-left: 10px;">(Ref: <?php echo esc_html( $analise_visceral['faixa_label'] ); ?>)</p>
+                        </div>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="_bioimpedancia_taxa_metabolica">6. Metabolismo Basal (Kcal)</label></th>
+                    <td>
+                        <div class="campo-input-group">
+                            <input type="number" step="1" id="_bioimpedancia_taxa_metabolica" name="_bioimpedancia_taxa_metabolica" value="<?php echo esc_attr( $taxa_metabolica ); ?>" class="regular-text" style="width: 100px;">
+                            <span id="taxa_metabolica_classificacao_display" class="analise-display" style="background-color: <?php echo esc_attr($cor_bmr); ?>;">
+                                <?php echo esc_html( $analise_bmr['classificacao'] ); ?>
+                            </span>
+                            <p class="description" id="taxa_metabolica_faixa_display" style="margin-left: 10px;">(Ref: <?php echo esc_html( $analise_bmr['faixa_label'] ); ?>)</p>
+                        </div>
+                    </td>
+                </tr>
+                <tr>
+                    <th><label for="_bioimpedancia_idade_corporal">7. Idade Corporal (anos)</label></th>
+                    <td>
+                        <div class="campo-input-group">
+                            <input type="number" step="1" id="_bioimpedancia_idade_corporal" name="_bioimpedancia_idade_corporal" value="<?php echo esc_attr( $idade_corporal ); ?>" class="regular-text" style="width: 100px;">
+                            <span id="idade_diferenca_display" style="margin-left: 10px; font-weight: bold;">
+                            <?php 
+                                if ( $idade_real_anos > 0 && $idade_corporal > 0 ) {
+                                    $diff = $idade_corporal - $idade_real_anos;
+                                    $text = ( $diff < 0 ) ? 'Mais Jovem' : ( ( $diff > 0 ) ? 'Mais Velha' : 'Igual' );
+                                    $color = ( $diff < 0 ) ? 'green' : ( ( $diff > 0 ) ? 'red' : 'inherit' );
+                                    echo '<span style="color: ' . esc_attr( $color ) . ';"> (' . abs( $diff ) . ' anos ' . esc_html( $text ) . ')</span>';
+                                }
+                            ?>
+                            </span>
+                        </div>
+                    </td>
+                </tr>
             </tbody>
         </table>
-        <?php
-    }
-
-    /**
-     * Renderiza o conteúdo da Meta Box "Ginecológico".
-     */
-    function dev_wordpress_render_ginecologico_data_meta_box( $post ) {
-        $data = get_post_meta( $post->ID );
         
-        $menopausa_sn = $data['_gineco_menopausa_sn'][0] ?? 'nao';
-        $medicamentos_sn = $data['_gineco_medicamentos_sn'][0] ?? 'nao';
-
-        $display_menopausa = ( $menopausa_sn === 'sim' ) ? 'inline' : 'none';
-        $display_medicamentos = ( $medicamentos_sn === 'sim' ) ? 'inline' : 'none';
-
+        <?php
+        // =====================================================================
+        // TABELA DE COMPARAÇÃO
+        // =====================================================================
+        $current_data_arr = [
+            'data'              => $data_medicao,
+            'peso'              => $peso_total,
+            'massa_muscular'    => $massa_muscular_esq,
+            'gordura_corporal'  => $gordura_corporal,
+            'taxa_metabolica'   => $taxa_metabolica,
+            'idade_corporal'    => $idade_corporal,
+            'imc'               => $imc_value,
+            'gordura_visceral'  => $gordura_visceral,
+        ];
+        
+        // Função de busca que pega o post anterior mais recente
+        $previous_data = dev_wordpress_get_previous_bioimpedancia_data( $paciente_id, $post->ID );
+        
+        // Renderiza a tabela de comparação
+        dev_wordpress_render_bioimpedancia_comparison_table( $current_data_arr, $previous_data );
+        
+        // =====================================================================
+        // ÁREA DOS GRÁFICOS (Adicionado para a visualização Chart.js)
+        // =====================================================================
         ?>
-        <table class="form-table">
-            <tbody>
-                <tr><th><label for="_gineco_primeira_menstruacao">Primeira Menstruação (Idade)</label></th>
-                    <td><input type="number" step="1" id="_gineco_primeira_menstruacao" name="_gineco_primeira_menstruacao" value="<?php echo esc_attr( $data['_gineco_primeira_menstruacao'][0] ?? '' ); ?>" style="width: 80px;"> anos</td></tr>
-                <tr><th><label for="_gineco_ciclo_regular">Ciclo Menstrual é regular?</label></th>
-                    <td>
-                        <label><input type="radio" name="_gineco_ciclo_regular" value="sim" <?php checked( $data['_gineco_ciclo_regular'][0] ?? 'nao', 'sim' ); ?>> Sim</label>
-                        <label style="margin-left: 20px;"><input type="radio" name="_gineco_ciclo_regular" value="nao" <?php checked( $data['_gineco_ciclo_regular'][0] ?? 'nao', 'nao' ); ?>> Não</label>
-                    </td>
-                </tr>
-                <tr><th><label>Está na Menopausa?</label></th>
-                    <td>
-                        <label><input type="radio" name="_gineco_menopausa_sn" value="sim" <?php checked( $menopausa_sn, 'sim' ); ?> onclick="document.getElementById('row_menopausa_idade').style.display='table-row';"> Sim</label>
-                        <label style="margin-left: 20px;"><input type="radio" name="_gineco_menopausa_sn" value="nao" <?php checked( $menopausa_sn, 'nao' ); ?> onclick="document.getElementById('row_menopausa_idade').style.display='none';"> Não</label>
-                    </td>
-                </tr>
-                <tr id="row_menopausa_idade" style="display: <?php echo esc_attr( $display_menopausa ); ?>;">
-                    <th><label for="_gineco_menopausa_idade">Idade que entrou na Menopausa</label></th>
-                    <td><input type="number" step="1" id="_gineco_menopausa_idade" name="_gineco_menopausa_idade" value="<?php echo esc_attr( $data['_gineco_menopausa_idade'][0] ?? '' ); ?>" style="width: 80px;"> anos</td>
-                </tr>
-                <tr><th><label for="_gineco_num_gestacoes">Nº de Gestações</label></th>
-                    <td><input type="number" step="1" id="_gineco_num_gestacoes" name="_gineco_num_gestacoes" value="<?php echo esc_attr( $data['_gineco_num_gestacoes'][0] ?? '' ); ?>" style="width: 80px;"></td></tr>
-                <tr><th><label for="_gineco_num_filhos">Nº de Filhos</label></th>
-                    <td><input type="number" step="1" id="_gineco_num_filhos" name="_gineco_num_filhos" value="<?php echo esc_attr( $data['_gineco_num_filhos'][0] ?? '' ); ?>" style="width: 80px;"></td></tr>
-                <tr><th><label>Uso de Hormonais (Anticoncepcional/Outros)?</label></th>
-                    <td>
-                        <label><input type="radio" name="_gineco_medicamentos_sn" value="sim" <?php checked( $medicamentos_sn, 'sim' ); ?> onclick="document.getElementById('row_medicamentos_quais').style.display='table-row';"> Sim</label>
-                        <label style="margin-left: 20px;"><input type="radio" name="_gineco_medicamentos_sn" value="nao" <?php checked( $medicamentos_sn, 'nao' ); ?> onclick="document.getElementById('row_medicamentos_quais').style.display='none';"> Não</label>
-                    </td>
-                </tr>
-                <tr id="row_medicamentos_quais" style="display: <?php echo esc_attr( $display_medicamentos ); ?>;">
-                    <th><label for="_gineco_medicamentos_quais">Quais?</label></th>
-                    <td><input type="text" id="_gineco_medicamentos_quais" name="_gineco_medicamentos_quais" value="<?php echo esc_attr( $data['_gineco_medicamentos_quais'][0] ?? '' ); ?>" class="regular-text"></td>
-                </tr>
-            </tbody>
-        </table>
+        <h3 style="margin-top: 30px; border-bottom: 1px solid #ccc; padding-bottom: 5px;"><?php esc_html_e( 'Relatório Gráfico (Histórico)', 'meu-tema' ); ?></h3>
+
+        <h4 class="analise-title"><?php esc_html_e( 'Histórico de Peso Corporal (Kg)', 'meu-tema' ); ?></h4>
+        <canvas id="chart-peso-corporal" style="max-height: 350px;"></canvas>
+        
+        <h4 class="analise-title"><?php esc_html_e( 'Composição Bi-Compartimental (%)', 'meu-tema' ); ?></h4>
+        <canvas id="chart-composicao-pizza" style="max-height: 350px;"></canvas>
+
+        <h4 class="analise-title" style="margin-top: 20px;"><?php esc_html_e( 'Percentual de Músculo Esquelético e Gordura Corporal (%)', 'meu-tema' ); ?></h4>
+        <canvas id="chart-composicao-barra" style="max-height: 400px;"></canvas>
+
+        <h4 class="analise-title" style="margin-top: 20px;"><?php esc_html_e( 'Idade Corporal vs. Idade Real (Anos)', 'meu-tema' ); ?></h4>
+        <canvas id="chart-idade-barra" style="max-height: 400px;"></canvas>
+
         <?php
     }
 
-endif; // Fim da correção is_admin() para Meta Boxes
+endif; // Fim da Seção 8 (Meta Boxes)
 
 
 // ======================================================================================
-// 8. SALVAMENTO DOS DADOS DAS METABOXES - ATUALIZADO
+// 9. LÓGICA DE SALVAMENTO DE METADADOS
 // ======================================================================================
 
 /**
- * Salva todos os dados das Meta Boxes de CPTs de avaliação e relatórios.
+ * Salva os dados das Meta Boxes de Perimetria e Bioimpedância.
+ *
  * @param int $post_id O ID do post que está sendo salvo.
  */
-function dev_wordpress_save_related_cpt_meta_data( $post_id ) {
-    // 1. Verificações de segurança
-    if ( ! isset( $_POST['avaliacao_corporal_nonce_field'] ) || ! wp_verify_nonce( $_POST['avaliacao_corporal_nonce_field'], AVALIACAO_CORPORAL_NONCE ) ) {
-        return $post_id;
-    }
-    if ( defined( 'DOING_AUTOSAVE' ) && DOING_AUTOSAVE ) {
-        return $post_id;
-    }
-    if ( wp_is_post_revision( $post_id ) ) {
-        return $post_id;
-    }
-    if ( ! current_user_can( 'edit_post', $post_id ) ) {
-        return $post_id;
-    }
-
-    $post_type = get_post_type( $post_id );
-
-    /**
-     * Array associativo de meta keys e suas funções de sanitização.
-     * Os nomes das meta keys devem ser os mesmos dos campos 'name' no HTML.
-     */
-    $all_fields = [
-        // CAMPOS DO PACIENTE (CPT: avaliacao_corporal)
-        '_paciente_nome'                  => 'sanitize_text_field',
-        '_paciente_nascimento'            => 'sanitize_text_field', // Data (mantém como string de data)
-        '_avaliacao_altura'               => 'floatval', // NOVO: Altura (cm) para cálculo do IMC
-        '_paciente_profissao'             => 'sanitize_text_field',
-        '_paciente_cpf'                   => 'sanitize_text_field',
-        '_paciente_contato'               => 'sanitize_text_field',
-        '_paciente_endereco'              => 'sanitize_text_field',
-        '_paciente_email'                 => 'sanitize_email',
-        // CAMPOS DA ANAMNESE (CPT: avaliacao_corporal)
-        '_anamnese_qp'                    => 'wp_kses_post', // Permite HTML simples
-        '_anamnese_hda'                   => 'wp_kses_post',
-        // CAMPOS DOS HÁBITOS (CPT: avaliacao_corporal)
-        '_habitos_alcool'                 => 'sanitize_text_field',
-        '_habitos_alcool_frequencia'      => 'sanitize_text_field',
-        '_habitos_tabagista'              => 'sanitize_text_field',
-        '_habitos_atividade_fisica'       => 'sanitize_text_field',
-        '_habitos_atividade_qual'         => 'sanitize_text_field',
-        '_habitos_atividade_frequencia'   => 'sanitize_text_field',
-        '_habitos_alimentacao_tipo'       => 'sanitize_text_field',
-        '_habitos_refeicoes_diarias'      => 'absint',
-        '_habitos_consumo_liquido'        => 'floatval',
-        '_habitos_sono_qualidade'         => 'sanitize_text_field',
-        '_habitos_sono_dormir'            => 'sanitize_text_field', // Time (HH:MM)
-        '_habitos_sono_acordar'           => 'sanitize_text_field', // Time (HH:MM)
-        '_habitos_intestino'              => 'sanitize_text_field',
-        // CAMPOS PATOLÓGICOS (CPT: avaliacao_corporal) - Exemplo parcial, incluir todos os _sn e _detalhe
-        '_patologicos_HAS_sn'             => 'sanitize_text_field', 
-        '_patologicos_HAS_detalhe'        => 'sanitize_text_field',
-        '_patologicos_DM_sn'              => 'sanitize_text_field', 
-        '_patologicos_DM_detalhe'         => 'sanitize_text_field',
-        '_patologicos_dislipidemia_sn'    => 'sanitize_text_field', 
-        '_patologicos_dislipidemia_detalhe' => 'sanitize_text_field',
-        '_patologicos_cardiacas_sn'       => 'sanitize_text_field', 
-        '_patologicos_cardiacas_detalhe'  => 'sanitize_text_field',
-        '_patologicos_endocrinas_sn'      => 'sanitize_text_field', 
-        '_patologicos_endocrinas_detalhe' => 'sanitize_text_field',
-        '_patologicos_outras_hpp_sn'      => 'sanitize_text_field', 
-        '_patologicos_outras_hpp_detalhe' => 'sanitize_text_field',
-        '_patologicos_familia_has_sn'     => 'sanitize_text_field',
-        '_patologicos_familia_has_detalhe' => 'sanitize_text_field',
-        '_patologicos_familia_dm_sn'      => 'sanitize_text_field',
-        '_patologicos_familia_dm_detalhe' => 'sanitize_text_field',
-        '_patologicos_familia_cancer_sn'  => 'sanitize_text_field',
-        '_patologicos_familia_cancer_detalhe' => 'sanitize_text_field',
-        '_patologicos_familia_obesidade_sn' => 'sanitize_text_field',
-        '_patologicos_familia_obesidade_detalhe' => 'sanitize_text_field',
-        '_patologicos_outras_hmf_sn'      => 'sanitize_text_field',
-        '_patologicos_outras_hmf_detalhe' => 'sanitize_text_field',
-        '_patologicos_medicamentos'       => 'wp_kses_post',
-        '_patologicos_cirurgias'          => 'wp_kses_post',
-        // CAMPOS GINECOLÓGICOS (CPT: avaliacao_corporal)
-        '_gineco_primeira_menstruacao'    => 'absint',
-        '_gineco_ciclo_regular'           => 'sanitize_text_field',
-        '_gineco_menopausa_sn'            => 'sanitize_text_field',
-        '_gineco_menopausa_idade'         => 'absint',
-        '_gineco_num_gestacoes'           => 'absint',
-        '_gineco_num_filhos'              => 'absint',
-        '_gineco_medicamentos_sn'         => 'sanitize_text_field',
-        '_gineco_medicamentos_quais'      => 'sanitize_text_field',
-
-        // CAMPOS DE PERIMETRIA (CPT: perimetria)
-        '_perimetria_data'                => 'sanitize_text_field',
-        '_perimetria_braco_d'             => 'floatval',
-        '_perimetria_braco_e'             => 'floatval',
-        '_perimetria_cintura'             => 'floatval',
-        '_perimetria_abdomen'             => 'floatval',
-        '_perimetria_quadril'             => 'floatval',
-        '_perimetria_observacoes'         => 'wp_kses_post',
-
-        // CAMPOS DE BIOIMPEDÂNCIA (CPT: bioimpedancia)
-        '_bioimpedancia_data'             => 'sanitize_text_field',
-        '_bioimpedancia_peso_total'       => 'floatval',
-        '_bioimpedancia_massa_gorda'      => 'floatval', 
-        '_bioimpedancia_massa_magra'      => 'floatval', 
-        '_bioimpedancia_agua_corporal'    => 'floatval',
-        '_bioimpedancia_taxa_metabolica'  => 'absint', 
-        '_bioimpedancia_idade_corporal'   => 'absint', 
-        '_bioimpedancia_imc'              => 'floatval', // Salva o valor calculado do JS
-        '_bioimpedancia_gordura_visceral' => 'absint', 
-
-        // CAMPO DE RELACIONAMENTO (Comum a Perimetria e Bioimpedância)
-        '_paciente_id'                    => 'absint', // O ID da Avaliação Corporal vinculada.
-    ];
-
-    // Itera sobre todos os campos e salva/atualiza o post meta
-    foreach ( $all_fields as $meta_key => $sanitization_func ) {
-        // Verifica se o campo existe no $_POST (formulário)
-        if ( isset( $_POST[ $meta_key ] ) ) {
-            // Sanitiza o valor
-            $new_value = call_user_func( $sanitization_func, $_POST[ $meta_key ] );
-
-            // Atualiza/Salva
-            if ( $new_value || $new_value === 0 ) { // Salva zero ou valor
-                update_post_meta( $post_id, $meta_key, $new_value );
-            } else { // Deleta se estiver vazio (melhor para performance e limpeza)
-                delete_post_meta( $post_id, $meta_key );
-            }
-        } elseif ( in_array( $post_type, ['perimetria', 'bioimpedancia'] ) && $meta_key === '_paciente_id' ) {
-            // Exceção: O campo _paciente_id (select) pode não vir se for 'Nenhum paciente selecionado'
-            delete_post_meta( $post_id, $meta_key );
-        }
-    }
-}
-add_action( 'save_post', 'dev_wordpress_save_related_cpt_meta_data' );
-
-
-// ======================================================================================
-// 9. LÓGICA DE CÁLCULO DE IMC E AJAX (NOVAS FUNÇÕES)
-// ======================================================================================
-
-/**
- * Enfileira o script de cálculo do IMC apenas na tela de Bioimpedância.
- * Também localiza a altura do paciente no script.
- */
-function dev_wordpress_enqueue_imc_calculator_script( $hook ) {
-    global $post;
-
-    // Apenas carrega na tela de edição (post.php ou post-new.php) e para o CPT 'bioimpedancia'
-    if ( ! in_array( $hook, [ 'post.php', 'post-new.php' ] ) || ( $post->post_type ?? '' ) !== 'bioimpedancia' ) {
+function dev_wordpress_save_relatorio_meta_data( $post_id ) {
+    
+    // Verifica se estamos salvando um dos CPTs de relatório
+    $cpt_type = get_post_type( $post_id );
+    if ( ! in_array( $cpt_type, [ 'perimetria', 'bioimpedancia' ] ) ) {
         return;
     }
 
-    // 1. Enfileira o JavaScript
-    wp_enqueue_script( 
-        'imc-calculator-js', 
-        get_template_directory_uri() . '/assets/js/imc-calculator.js', 
-        [ 'jquery' ], 
-        '1.0', 
-        true 
-    );
+    // 1. Verificações de segurança
+    if ( defined( 'DOING_AUTOSAVE' ) && DOING_AUTOSAVE ) return;
+    if ( ! current_user_can( 'edit_post', $post_id ) ) return;
+    if ( ! isset( $_POST['avaliacao_corporal_nonce_field'] ) ) return;
+    if ( ! wp_verify_nonce( $_POST['avaliacao_corporal_nonce_field'], AVALIACAO_CORPORAL_NONCE ) ) return;
 
-    // 2. Tenta obter a altura do paciente e a idade real
-    $altura_cm = 0;
-    $idade_real_anos = 0; // Inicializa a idade real
+    // 2. Define o array de campos e sanitiza o valor (textos/números)
+    $fields_to_save = [];
     
-    $paciente_id = get_post_meta( $post->ID, '_paciente_id', true );
-    
-    if ( $paciente_id ) {
-        // Busca a Altura salva
-        $altura_cm = floatval( get_post_meta( $paciente_id, '_avaliacao_altura', true ) ); 
-        
-        // Busca a Data de Nascimento e calcula a idade real em anos (integer)
-        $data_nascimento_str = get_post_meta( $paciente_id, '_paciente_nascimento', true );
-        if ($data_nascimento_str) {
-             $data_nascimento = new DateTime($data_nascimento_str);
-             $hoje = new DateTime();
-             // Obtém apenas os anos (y)
-             $idade_real_anos = $data_nascimento->diff($hoje)->y; 
+    // Campo Comum
+    $fields_to_save['_paciente_id'] = absint( $_POST['_paciente_id'] ?? 0 );
+
+    if ( $cpt_type === 'perimetria' ) {
+        $fields_to_save['_perimetria_data'] = sanitize_text_field( $_POST['_perimetria_data'] ?? '' );
+        $fields_to_save['_perimetria_braco_d'] = floatval( $_POST['_perimetria_braco_d'] ?? 0 );
+        $fields_to_save['_perimetria_braco_e'] = floatval( $_POST['_perimetria_braco_e'] ?? 0 );
+        $fields_to_save['_perimetria_cintura'] = floatval( $_POST['_perimetria_cintura'] ?? 0 );
+        $fields_to_save['_perimetria_abdomen'] = floatval( $_POST['_perimetria_abdomen'] ?? 0 );
+        $fields_to_save['_perimetria_quadril'] = floatval( $_POST['_perimetria_quadril'] ?? 0 );
+        $fields_to_save['_perimetria_observacoes'] = sanitize_textarea_field( $_POST['_perimetria_observacoes'] ?? '' );
+
+    } elseif ( $cpt_type === 'bioimpedancia' ) {
+        $fields_to_save['_bioimpedancia_data'] = sanitize_text_field( $_POST['_bioimpedancia_data'] ?? '' );
+        $fields_to_save['_bioimpedancia_peso_total'] = floatval( $_POST['_bioimpedancia_peso_total'] ?? 0 );
+        $fields_to_save['_bioimpedancia_massa_magra'] = floatval( $_POST['_bioimpedancia_massa_magra'] ?? 0 );
+        $fields_to_save['_bioimpedancia_massa_gorda'] = floatval( $_POST['_bioimpedancia_massa_gorda'] ?? 0 );
+        $fields_to_save['_bioimpedancia_taxa_metabolica'] = absint( $_POST['_bioimpedancia_taxa_metabolica'] ?? 0 );
+        $fields_to_save['_bioimpedancia_idade_corporal'] = absint( $_POST['_bioimpedancia_idade_corporal'] ?? 0 );
+        $fields_to_save['_bioimpedancia_imc'] = floatval( $_POST['_bioimpedancia_imc'] ?? 0 ); // Recebido do JS
+        $fields_to_save['_bioimpedancia_gordura_visceral'] = absint( $_POST['_bioimpedancia_gordura_visceral'] ?? 0 );
+    }
+
+    // 3. Salva os dados
+    foreach ( $fields_to_save as $key => $value ) {
+        update_post_meta( $post_id, $key, $value );
+    }
+}
+add_action( 'save_post', 'dev_wordpress_save_relatorio_meta_data' );
+
+
+
+
+
+
+
+if ( is_admin() ) :
+
+    /**
+     * Adiciona um link "Ver Relatório" na lista de posts do CPT 'bioimpedancia'.
+     */
+    function devwp_add_view_link_to_bioimpedancia_list( $actions, $post ) {
+        // Verifica se estamos no CPT correto e se o post está publicado
+        if ( $post->post_type === 'bioimpedancia' && $post->post_status === 'publish' ) {
+            // Cria o novo link
+            $view_link = get_permalink( $post->ID );
+            $actions['view_report'] = '<a href="' . esc_url( $view_link ) . '" target="_blank" rel="noopener">Ver Relatório</a>';
+        }
+        return $actions;
+    }
+    add_filter( 'post_row_actions', 'devwp_add_view_link_to_bioimpedancia_list', 10, 2 );
+
+    /**
+     * Adiciona uma Meta Box de Ações na tela de edição da Bioimpedância.
+     */
+    function devwp_add_bioimpedancia_actions_meta_box() {
+        add_meta_box(
+            'bioimpedancia_acoes',
+            __( 'Ações do Relatório', 'meu-tema' ),
+            'devwp_render_bioimpedancia_actions_meta_box_content',
+            'bioimpedancia', // CPT alvo
+            'side',          // Posição: na barra lateral
+            'high'           // Prioridade: no topo
+        );
+    }
+    add_action( 'add_meta_boxes', 'devwp_add_bioimpedancia_actions_meta_box' );
+
+    /**
+     * Renderiza o conteúdo da Meta Box de Ações.
+     */
+    function devwp_render_bioimpedancia_actions_meta_box_content( $post ) {
+        // O link só existe se o post estiver publicado
+        if ( get_post_status( $post ) === 'publish' ) {
+            $public_link = get_permalink( $post->ID );
+            echo '<p><a href="' . esc_url( $public_link ) . '" class="button button-secondary" target="_blank" rel="noopener noreferrer">Ver Relatório Público</a></p>';
+            echo '<p class="description">Use este link para visualizar a versão final do relatório para o paciente.</p>';
+        } else {
+            echo '<p>' . esc_html__( 'Publique este relatório para gerar o link público.', 'meu-tema' ) . '</p>';
         }
     }
 
-    // 3. Localiza variáveis no script JS
-    wp_localize_script( 
-        'imc-calculator-js', 
-        'ImcData', 
-        [
-            'initial_height_cm' => $altura_cm,
-            'initial_real_age'  => $idade_real_anos, // NOVO: Idade Real em anos
-            'ajax_url'          => admin_url( 'admin-ajax.php' ), 
-        ]
-    );
-}
-add_action( 'admin_enqueue_scripts', 'dev_wordpress_enqueue_imc_calculator_script' );
+endif; // Fim do is_admin() para os links
 
 
+
+
+
+// ======================================================================================
+// 10. ENFILEIRAMENTO DE SCRIPTS E ESTILOS (FRONT-END)
+// ======================================================================================
 /**
- * AJAX: Busca a altura de um CPT 'avaliacao_corporal' para cálculo de IMC.
- * O Javascript chama esta função quando o paciente é alterado.
+ * Enqueue de scripts e estilos para o front-end (página pública do relatório).
  */
-function dev_wordpress_get_paciente_altura_ajax() {
-    // 1. Verifica permissão (apenas usuários logados no admin)
-    if ( ! current_user_can( 'edit_posts' ) ) {
-        wp_send_json_error( [ 'message' => 'Permissão negada.' ] );
+/**
+ * Gera a imagem do avatar para OpenGraph
+ */
+function devwp_get_avatar_og_image($imc, $genero) {
+    // Determina a classificação baseada no IMC
+    $classe = 'normal'; // padrão
+
+    if ($imc < 18.5) {
+        $classe = 'abaixo';
+    } elseif ($imc >= 18.5 && $imc < 25) {
+        $classe = 'normal';
+    } elseif ($imc >= 25 && $imc < 30) {
+        $classe = 'acima1';
+    } elseif ($imc >= 30 && $imc < 35) {
+        $classe = 'acima2';
+    } elseif ($imc >= 35 && $imc < 40) {
+        $classe = 'acima3';
+    } elseif ($imc >= 40 && $imc < 45) {
+        $classe = 'alto1';
+    } elseif ($imc >= 45 && $imc < 50) {
+        $classe = 'alto2';
+    } else {
+        $classe = 'alto3';
     }
 
-    // 2. Sanitiza a entrada
-    $paciente_id = absint( $_POST['paciente_id'] ?? 0 );
+    // Define o caminho da imagem
+    $avatar_path = "/assets/images/avatares/{$genero}-{$classe}.png";
+    $avatar_url = get_template_directory_uri() . $avatar_path;
 
-    if ( ! $paciente_id ) {
-        wp_send_json_error( [ 'message' => 'ID do paciente inválido.' ] );
+    return $avatar_url;
+}
+
+function devwp_enqueue_frontend_bio_scripts() {
+
+    // 1. Condição: Carregar scripts SOMENTE na página de um post 'bioimpedancia'
+    if ( is_singular( 'bioimpedancia' ) ) {
+        // Enfileira estilos
+        wp_enqueue_style( 'bio-avatares', get_template_directory_uri() . '/assets/css/avatares.css', [], '1.0' );
+        
+        // Enfileira o Chart.js da CDN
+        wp_enqueue_script( 'chartjs', 'https://cdn.jsdelivr.net/npm/chart.js', [], '4.4.0', true );
+        
+        // Enfileira nossos scripts
+        wp_enqueue_script( 'bio-charts', get_template_directory_uri() . '/assets/js/bio-charts.js', ['chartjs'], '1.0', true );
+        wp_enqueue_script( 'bio-avatares', get_template_directory_uri() . '/assets/js/bio-avatares.js', [], '1.0', true );
+        
+        // Passa a URL do tema para o JavaScript
+        wp_localize_script( 'bio-avatares', 'themeUri', get_template_directory_uri() );
+        
+        // 2. Enfileira a biblioteca Chart.js (CDN)
+        wp_enqueue_script( 
+            'chart-js', 
+            'https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js', 
+            [], 
+            '4.4.1', 
+            true 
+        );
+
+        // 3. Enfileira o seu script principal que renderiza os gráficos
+        wp_enqueue_script( 
+            'imc-calculator-js', 
+            get_template_directory_uri() . '/assets/js/imc-calculator.js', 
+            [ 'chart-js' ], // Define que o Chart.js deve ser carregado antes
+            '1.0.0', 
+            true 
+        );
+
+        // 4. Passa os dados do PHP para o JavaScript
+        // Precisamos buscar o histórico do paciente para que o JS possa construir os gráficos.
+        $paciente_id = get_post_meta( get_the_ID(), '_paciente_id', true );
+        $history_data = [];
+        $idade_real_anos = 0;
+
+        if ( $paciente_id ) {
+            $paciente_id = absint($paciente_id);
+            // Reutiliza a função que já busca todo o histórico
+            $history_data = dev_wordpress_get_bioimpedancia_history( $paciente_id ); 
+
+            // Busca a idade real para o gráfico comparativo
+            $data_nascimento_str = get_post_meta( $paciente_id, '_paciente_nascimento', true );
+            if ($data_nascimento_str) {
+                $data_nascimento = new DateTime($data_nascimento_str);
+                $hoje = new DateTime();
+                $idade_real_anos = $data_nascimento->diff($hoje)->y;
+            }
+        }
+
+        $data_for_js = [
+            'history_data'   => $history_data, // Todo o histórico para os gráficos de evolução
+            'initial_real_age' => $idade_real_anos, // Idade real do paciente
+        ];
+
+        // Disponibiliza os dados para o 'imc-calculator-js' na variável `ImcData`
+        wp_localize_script( 'imc-calculator-js', 'ImcData', $data_for_js );
     }
-
-    // 3. Busca o Altura (meta key: _avaliacao_altura) e a Data de Nascimento
-    $altura_cm = floatval( get_post_meta( $paciente_id, '_avaliacao_altura', true ) );
-    $data_nascimento_str = get_post_meta( $paciente_id, '_paciente_nascimento', true );
-    
-    // Calcula a Idade Real em anos
-    $idade_real_anos = 0;
-    if ($data_nascimento_str) {
-        $data_nascimento = new DateTime($data_nascimento_str);
-        $hoje = new DateTime();
-        $idade_real_anos = $data_nascimento->diff($hoje)->y; // Obtém apenas os anos
-    }
-
-    // 4. Envia o JSON de sucesso
-    wp_send_json_success( [ 
-        'altura_cm'       => $altura_cm,
-        'idade_real_anos' => $idade_real_anos, // NOVO: Retorna a Idade Real
-    ] );
-
-    // Termina a execução do script AJAX
-    wp_die();
-}add_action( 'wp_ajax_dev_wordpress_get_paciente_altura', 'dev_wordpress_get_paciente_altura_ajax' );
-
-// ======================================================================================
-// FIM DO FUNCTIONS.PHP
-// ======================================================================================
+}
+add_action( 'wp_enqueue_scripts', 'devwp_enqueue_frontend_bio_scripts' );
